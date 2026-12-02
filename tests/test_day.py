@@ -1,4 +1,8 @@
 """End-to-end test of one business day: open, sell, void, waste, deliver, close, carry over."""
+import io
+
+from openpyxl import load_workbook
+
 from conftest import ing_id, login, menu_ids, open_shift, ref, sell
 
 
@@ -85,3 +89,62 @@ def test_excel_roundtrip(cl):
     r = cl.post("/api/excel", headers=M, files={"file": ("x.xlsx", data)})
     assert r.status_code == 200 and r.json()["menu_items"] == 8 and r.json()["new_ingredients"] == 0
     assert ref()
+
+
+def test_manager_recipe_workbook_download_preview_and_approval(cl):
+    manager = login(cl, "2222")
+    response = cl.get("/api/excel", headers=manager)
+    assert response.status_code == 200
+    assert "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" in response.headers["content-type"]
+    assert "cfc-recipes.xlsx" in response.headers["content-disposition"]
+
+    wb = load_workbook(io.BytesIO(response.content))
+    assert {"Recipes", "Inventory Reference", "Instructions"} <= set(wb.sheetnames)
+    recipes, inventory = wb["Recipes"], wb["Inventory Reference"]
+    items = cl.get("/api/menu-items", headers=manager).json()
+    ingredient_rows = cl.get("/api/ingredients", headers=manager).json()
+    menu_ids_in_file = {recipes.cell(row, 1).value for row in range(2, recipes.max_row + 1)}
+    inventory_ids_in_file = {inventory.cell(row, 1).value for row in range(2, inventory.max_row + 1)}
+    assert menu_ids_in_file == {item["id"] for item in items}
+    assert inventory_ids_in_file == {item["id"] for item in ingredient_rows if item["active"]}
+    menu_rows = {row[0]: row[1:] for row in recipes.iter_rows(min_row=2, values_only=True)}
+    for item in items:
+        row = menu_rows[item["id"]]
+        assert row[0] == item["name"]
+        assert row[1] == item["variant"]
+        assert row[2] == item["category"]
+    assert any(dv.formula1 == "=InventoryItems" for dv in recipes.data_validations.dataValidation)
+    assert any("g,kg,ml,L,pcs" in (dv.formula1 or "") for dv in recipes.data_validations.dataValidation)
+
+    tomato = next(item for item in ingredient_rows if item["name"] == "Tomatoes")
+    mandi_id = next(item["id"] for item in items if item["name"] == "Chicken Mandi")
+    blank_row = next(row for row in range(2, recipes.max_row + 1)
+                     if recipes.cell(row, 1).value == mandi_id and recipes.cell(row, 6).value is None)
+    recipes.cell(blank_row, 5, tomato["id"])
+    recipes.cell(blank_row, 6, tomato["name"])
+    recipes.cell(blank_row, 7, 0.05)
+    recipes.cell(blank_row, 8, "kg")
+    recipes.cell(blank_row, 9, "Added during template verification")
+    completed = io.BytesIO()
+    wb.save(completed)
+    workbook_data = completed.getvalue()
+
+    file = {"file": ("completed-recipes.xlsx", workbook_data)}
+    preview = cl.post("/api/excel?preview=true", headers=manager, files=file)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["preview"] and preview.json()["menu_items"] == len(items)
+    assert preview.json()["recipe_lines"] > 0
+    assert not any(line["ingredient_id"] == tomato["id"]
+                   for line in next(item for item in cl.get("/api/menu-items", headers=manager).json()
+                                    if item["id"] == mandi_id)["recipe"])
+
+    approved = cl.post("/api/excel", headers=manager, files=file)
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["preview"] is False
+    saved = next(item for item in cl.get("/api/menu-items", headers=manager).json() if item["id"] == mandi_id)
+    assert any(line["ingredient_id"] == tomato["id"] and line["qty"] == 50 and
+               line["note"] == "Added during template verification" for line in saved["recipe"])
+
+    script = cl.get("/static/app.js").text
+    assert "Download Recipe Template" in script and 'download("/api/excel"' in script
+    assert "Preview Recipe Import" in script and "Approve & Import Recipes" in script

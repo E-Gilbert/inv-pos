@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0-dev — 2026-12-01 (sales check against MICROS)
+
+The manager's stock records are checked every day against what MICROS sold. Schema v7.
+
+- **MICROS daily sales report**: `POST /api/pos-sales/import` reads the "Subtotal By Family Group" report (Excel, CSV, PDF or text export, or pasted text) for one business day. Items are matched by MICROS object number and menu level (Reg, Dbl/Lrg…). Every quantity is checked against gross sales using the report's own tax ratio. A second report for the same day replaces the first; a multi-day report is refused.
+- **Sales recipes** (`/api/pos-items`): what one sale of each MICROS item takes from the tracked stock, kept apart from the INV-POS menu. Status: uses tracked stock, no tracked stock, under review, or new (first seen on a report). Each change needs a reason and is kept in the audit log (`/api/pos-items/log`). Recipe files load and download as CSV (`/api/pos-items/import`, `/api/pos-items/export.csv`). `menus/cfc_micros_recipes.csv` is the component list confirmed by the CFC manager on 1 Dec 2026 (132 items).
+- **Sales check** (`GET /api/sales-check?from=&to=`): for each tracked item and day, physical use (opening + additions − closing), the manager's system sales and the calculated quantity. Quantities the manager's notes explain (`sales_check_note_words`) and recorded waste come off physical use; stock missing between a closing and the next opening is added back. Status within `sales_check_tolerance_pct` (default 2 %, at least 1 piece / 100 g / 100 ml). Totals over the days that have both, days within tolerance, and items off in the same direction three or more days running.
+- **Daily records import**: `only_new=true` skips days already recorded, so the manager's month workbook can be imported again as sheets are added. Sheets with Excel's default names ("Sheet1") are skipped with a warning instead of being read as the 1st.
+- `pypdf` added for PDF reports.
+- 6 new tests (80 total); the suite passes on SQLite and Postgres.
+
 ## 1.1.0-dev — 2026-11-04 (records import, analytics, CFC branding)
 
 - **Past records in any common layout.** Setup → Import, and the first *Open day* screen, read CFC's workbook (one sheet per day) or a flat table (CSV, or one Excel sheet with a date column). Column names are recognised from common variants (received / purchases / delivered, closing / count, sales / sold, waste, unit, unit cost, remarks…); dates in 03/11/2026, 2026-11-03, 3 Nov 2026 or real Excel dates; comma, semicolon or tab separated. A blank opening is taken from the item's previous closing.

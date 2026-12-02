@@ -53,7 +53,10 @@ def period_from_filename(filename):
 
 
 def _days_from_sheet(name):
-    """'1st' -> [1]; '4th-5th' -> [4, 5]. Returns [] if the name has no day."""
+    """'1st' -> [1]; '4th-5th' -> [4, 5]. Returns [] if the name has no day.
+    Excel's default names ("Sheet1", "Sheet 2") are not days."""
+    if re.fullmatch(r"\s*sheet\s*\d*\s*", name or "", re.I):
+        return []
     nums = [int(n) for n in DAY_RE.findall(name)]
     nums = [n for n in nums if 1 <= n <= 31]
     if len(nums) >= 2:
@@ -130,7 +133,9 @@ def parse(data: bytes, filename="", year=None, month=None):
         note_col = max(cols.values()) + 1
         days = _days_from_sheet(ws.title)
         if not days:
-            issue("error", ws.title, None, "Sheet name has no day number; can't date it.", "no_date")
+            issue("warning", ws.title, None, "Sheet name has no day number, so it was skipped. Rename it with its day "
+                  "(for example '28th' or '28th-29th') to include it.", "no_date")
+            continue
         dates = []
         if days and year and month:
             try:

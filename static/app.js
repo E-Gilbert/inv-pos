@@ -1067,6 +1067,14 @@ async function viewStock(el) {
     document.getElementById("st").innerHTML = `
       ${!stock.day ? `<div class="note">No day is open: showing last night's counted stock. Recording waste, deliveries and adjustments needs an open day.</div>` : ""}
       <div class="grid2">
+        ${can("data.export") || can("data.import") ? `<div class="panel">
+          <h3>Recipes & stock consumption</h3>
+          <div class="small muted">Download a workbook generated from today's POS menu and inventory items, then upload it here after filling in each recipe. Only approved recipes are used for automatic stock deductions.</div>
+          <div class="row" style="margin-top:10px">
+            ${can("data.export") ? `<div class="shrink"><button class="btn primary" id="recipe-template">Download Recipe Template</button></div>` : ""}
+            ${can("data.import") ? `<div class="shrink"><button class="btn" id="recipe-manage">Upload / review recipes</button></div>` : ""}
+          </div>
+        </div>` : ""}
         <div class="panel"><h3>Record waste / spoilage</h3>
           <div class="small muted">Record it when it happens (e.g. chapati that overstayed), so it doesn't show up as missing stock at closing.</div>
           <div class="row"><div><label>Item</label><select id="wi">${opts}</select></div>
@@ -1125,6 +1133,12 @@ async function viewStock(el) {
       </tbody></table>`;
     };
     drawTable();
+    document.getElementById("recipe-template")?.addEventListener("click", () => download("/api/excel", "inv-pos-recipes.xlsx"));
+    document.getElementById("recipe-manage")?.addEventListener("click", () => {
+      S.view = "setup";
+      S.setupTab = "excel";
+      render();
+    });
     el.querySelectorAll("[data-sf]").forEach((b) => b.addEventListener("click", () => { S.stockFilter = b.dataset.sf; viewStock(el); }));
     document.getElementById("ss").addEventListener("input", (e) => { S.stockSearch = e.target.value; drawTable(); });
     const unitOf = (sel) => sel.selectedOptions[0]?.dataset.u;
@@ -1708,7 +1722,7 @@ async function setupMenu(sv) {
     ${items.filter((i) => (!S.menuQ || i.name.toLowerCase().includes(S.menuQ.toLowerCase())) && (!S.menuCat || (i.category || "") === S.menuCat) && (!S.menuFlag || i.flag)).map((i) => {
       const pc = i.price ? (i.food_cost / i.price) * 100 : 0;
       return `<tr class="${i.active ? "" : "void"}"><td><b>${esc(i.name)}</b>${i.flag ? ` <span class="tag bad" title="${esc(i.flag)}">review</span><div class="small" style="color:var(--bad)">${esc(i.flag)}</div>` : ""}${i.available_days ? ` <span class="tag grey">${esc(i.available_days)} only</span>` : ""}</td><td>${esc(i.category || "")}</td><td class="small">${esc([i.sku, i.barcode].filter(Boolean).join(" · "))}</td><td class="num">${money(i.price)}</td>
-        <td class="small">${i.recipe.length ? i.recipe.map((r) => `${esc(r.name)} ${r.qty}${r.unit}`).join(", ") : `<span class="tag warn">no recipe</span>`}</td>
+        <td class="small">${i.recipe.length ? i.recipe.map((r) => `${esc(r.name)} ${r.qty}${r.unit}${r.note ? ` (${esc(r.note)})` : ""}`).join(", ") : `<span class="tag warn">no recipe</span>`}</td>
         <td class="num">${money(i.food_cost)}</td><td class="num"><span class="tag ${pc > 40 ? "bad" : pc > 32 ? "warn" : "ok"}">${pc.toFixed(0)}%</span></td>
         <td><button class="btn" data-e="${i.id}">Edit</button></td></tr>`;
     }).join("")}</tbody></table></div></div>`;
@@ -1718,7 +1732,7 @@ async function setupMenu(sv) {
   sv.querySelector("#mfl").addEventListener("change", (e) => { S.menuFlag = e.target.checked; rerender(); });
   const edit = (item) => {
     const it = item || { name: "", category: "", price: "", active: 1, recipe: [], sku: "", barcode: "" };
-    let lines = it.recipe.map((r) => ({ ingredient_id: r.ingredient_id, qty: r.qty }));
+    let lines = it.recipe.map((r) => ({ ingredient_id: r.ingredient_id, qty: r.qty, note: r.note || "" }));
     const act = ings.filter((i) => i.active);
     const m = modal(`<h2>${item ? "Edit" : "New"} menu item</h2>
       <div class="row"><div><label>Name</label><input id="mn" value="${esc(it.name)}" maxlength="80"></div><div><label>Category</label><input id="mc" value="${esc(it.category || "")}" list="catlist" maxlength="40"></div></div>
@@ -1742,9 +1756,11 @@ async function setupMenu(sv) {
       m.querySelector("#rl").innerHTML = lines.map((l, i) => `<div class="row" style="margin-top:6px">
         <div><select data-li="${i}">${act.map((a) => `<option value="${a.id}" ${a.id === l.ingredient_id ? "selected" : ""}>${esc(a.name)} (${a.unit})</option>`).join("")}</select></div>
         <div style="max-width:140px"><input data-lq="${i}" type="number" min="0" step="any" value="${esc(l.qty)}" placeholder="qty"></div>
+        <div><input data-ln="${i}" value="${esc(l.note || "")}" maxlength="300" placeholder="optional preparation note"></div>
         <div class="shrink"><button class="btn danger" data-ld="${i}" aria-label="Remove">✕</button></div></div>`).join("") || `<div class="muted small" style="margin-top:6px">No ingredients: this item won't affect stock.</div>`;
       m.querySelectorAll("[data-li]").forEach((s) => s.addEventListener("change", () => { lines[s.dataset.li].ingredient_id = Number(s.value); }));
       m.querySelectorAll("[data-lq]").forEach((s) => s.addEventListener("input", () => { lines[s.dataset.lq].qty = s.value; }));
+      m.querySelectorAll("[data-ln]").forEach((s) => s.addEventListener("input", () => { lines[s.dataset.ln].note = s.value; }));
       m.querySelectorAll("[data-ld]").forEach((s) => s.addEventListener("click", () => { lines.splice(s.dataset.ld, 1); drawLines(); }));
     };
     drawLines();
@@ -1758,7 +1774,7 @@ async function setupMenu(sv) {
         active: m.querySelector("#ma").value === "1", sku: m.querySelector("#ms").value || null, barcode: m.querySelector("#mb").value || null,
         variant_group: m.querySelector("#mvg").value || null, variant: m.querySelector("#mvv").value || null,
         available_days: m.querySelector("#mdays").value || null, description: m.querySelector("#mdesc").value || null,
-        recipe: lines.map((l) => ({ ingredient_id: l.ingredient_id, qty: Number(l.qty) })) };
+        recipe: lines.map((l) => ({ ingredient_id: l.ingredient_id, qty: Number(l.qty), note: l.note || null })) };
       try {
         await api(item ? `/api/menu-items/${item.id}` : "/api/menu-items", { method: item ? "PUT" : "POST", json: body });
         closeModal(); toast("Saved"); await loadMenu(); setupMenu(sv);
@@ -1821,14 +1837,13 @@ async function setupExcel(sv) {
       <div class="shrink"><button class="btn" id="mpv">Check file</button></div><div class="shrink"><button class="btn primary" id="mup" disabled>Import menu</button></div>
       ${can("data.export") ? `<div class="shrink"><button class="btn" id="mdl">Download current menu</button></div>` : ""}</div>
     <div class="err" id="merr2"></div><div id="mok"></div></div>
-    <div class="panel"><h2>Menu, recipes & items (Excel / CSV)</h2>
-    <p>Download the file first: it contains everything currently in the system (or examples if empty) and a <b>How to fill</b> sheet.
-       A CSV with the Ingredients columns also works for stock items.</p>
-    <div class="row" style="max-width:640px"><div class="shrink"><button class="btn" id="dl">Download Excel</button></div>
+    <div class="panel"><h2>Recipe workbook</h2>
+    <p>Download the current menu-driven recipe workbook. It includes existing menu IDs, variants, current recipes, blank ingredient rows, and the inventory reference dropdown list, with an Instructions sheet. Fill in the Recipes sheet, save it, then upload it for validation and preview. The workbook does not create menu or inventory items.</p>
+    <div class="row" style="max-width:640px"><div class="shrink"><button class="btn primary" id="dl">Download Recipe Template</button></div>
       ${can("data.export") ? `<div class="shrink"><button class="btn" id="dls">Stock CSV</button></div>` : ""}</div>
     <h3 style="margin-top:20px">Import</h3>
-    <div class="note">Check first: nothing is saved until you press <b>Import</b>, and if any row has a problem nothing is saved. Importing replaces the recipe of every dish in the file; an item's unit can't change once it has stock history.</div>
-    <div class="row"><div><input type="file" id="f" accept=".xlsx,.csv"></div><div class="shrink"><button class="btn" id="pv">Check file</button></div><div class="shrink"><button class="btn primary" id="up" disabled>Import</button></div></div>
+    <div class="note">First choose the completed workbook and preview it. Menu IDs and inventory IDs/names are validated without creating duplicates. Nothing is saved until you approve the preview; if any row has a problem, no recipes change. Importing replaces only the listed menu items’ recipes.</div>
+    <div class="row"><div><input type="file" id="f" accept=".xlsx,.csv" aria-label="Completed recipe workbook"></div><div class="shrink"><button class="btn" id="pv">Preview Recipe Import</button></div><div class="shrink"><button class="btn primary" id="up" disabled>Approve & Import Recipes</button></div></div>
     <div class="err" id="xerr"></div><div id="xok"></div></div>
     <div class="panel"><h2>Import past stock records</h2>
       <div class="info">A workbook can contain only the items recorded that day; it does not replace or deactivate the full stock-item list. Items omitted from a partial history file carry forward their latest known closing count.</div>
@@ -1863,11 +1878,14 @@ async function setupExcel(sv) {
     const fd = new FormData(); fd.append("file", f);
     try {
       const r = await api("/api/excel" + (preview ? "?preview=true" : ""), { method: "POST", body: fd });
-      document.getElementById("xok").innerHTML = `<div class="info" style="margin-top:10px">${preview ? "File is OK. It would import" : "Imported."}
-        ${r.ingredients} items (${r.new_ingredients} new, ${r.updated} updated), ${r.menu_items} menu items, ${r.recipe_lines} recipe lines.
-        ${r.changes?.length ? `<br><b>Changes to existing prices/costs:</b> ${r.changes.map((c) => esc(`${c.menu_item || c.ingredient}: ${c.field} ${c.old} → ${c.new}`)).join("; ")}` : ""}</div>`;
+      document.getElementById("xok").innerHTML = `<div class="info" style="margin-top:10px">${preview ? "<b>Recipe import preview</b>" : "<b>Recipes imported and approved</b>"}<br>
+        ${r.menu_items} menu items checked, ${r.recipe_lines} ingredient lines ${preview ? "proposed" : "saved"}.
+        ${r.unconfigured_menu_items != null ? `<br>${r.unconfigured_menu_items} active menu item(s) will remain unconfigured and will not deduct stock.` : ""}
+        ${r.changes?.length ? `<br><b>Recipe changes:</b> ${r.changes.length} menu item recipe(s) will change.` : ""}
+        ${r.ingredients ? `<br>${r.ingredients} inventory items (${r.new_ingredients} new, ${r.updated} updated).` : ""}
+        ${r.changes?.length && r.ingredients ? `<br><b>Changes to existing prices/costs:</b> ${r.changes.map((c) => esc(`${c.menu_item || c.ingredient}: ${c.field} ${c.old} → ${c.new}`)).join("; ")}` : ""}</div>`;
       document.getElementById("up").disabled = !preview;
-      if (!preview) await loadMenu();
+      if (!preview) { await loadMenu(); await refreshState(); }
     } catch (e) { document.getElementById("xerr").textContent = e.message; document.getElementById("up").disabled = true; }
   };
   document.getElementById("f").onchange = () => { document.getElementById("up").disabled = true; };

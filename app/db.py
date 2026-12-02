@@ -25,7 +25,7 @@ from datetime import datetime
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.environ.get("CFC_DB", os.path.join(BASE_DIR, "data", "cfc.db"))
 DATA_DIR = os.path.dirname(DB_PATH)
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 BACKEND = "postgres" if DATABASE_URL.startswith(("postgres://", "postgresql://")) else "sqlite"
 
@@ -185,6 +185,11 @@ DEFAULT_SETTINGS = {
     "business_phone": "",
     "notification_phone": "0759795356",
     # 1 = the first stock entry of a new day opens it with last night's closing carried over.
+    # Sales check (MICROS sales x stock recipes vs the manager's counts): a gap within this % of the
+    # stock used, or within one piece / 100 g / 100 ml, counts as matching.
+    "sales_check_tolerance_pct": "2",
+    # Words in a record's note that mean the shortfall on that line is explained (comma separated).
+    "sales_check_note_words": "barista,waste,compens,compans,exchanged,complimentary,staff meal",
     "auto_open_day": "1" if os.environ.get("INVPOS_AUTO_OPEN_DAY", "").strip() == "1" else "0",
 }
 
@@ -369,7 +374,38 @@ def _migrate_to_5(c):
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_staff_email ON staff(email) WHERE email IS NOT NULL")
 
 
-MIGRATIONS = {2: _migrate_to_2, 3: _migrate_to_3, 4: _migrate_to_4, 5: _migrate_to_5}
+def _migrate_to_6(c):
+    """Optional preparation / recipe notes on each menu-item ingredient row."""
+    if "note" not in _cols(c, "recipe_lines"):
+        c.execute("ALTER TABLE recipe_lines ADD COLUMN note TEXT")
+
+
+V7_TABLES = """
+CREATE TABLE IF NOT EXISTS pos_items (
+    id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE COLLATE NOCASE, number TEXT, name TEXT NOT NULL,
+    level TEXT, family TEXT, price REAL,
+    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('recipe','none','review','new')),
+    note TEXT, first_seen TEXT, last_seen TEXT);
+CREATE TABLE IF NOT EXISTS pos_recipe_lines (
+    pos_item_id INTEGER NOT NULL REFERENCES pos_items(id) ON DELETE CASCADE,
+    ingredient_id INTEGER NOT NULL REFERENCES ingredients(id), qty REAL NOT NULL CHECK (qty > 0),
+    PRIMARY KEY (pos_item_id, ingredient_id));
+CREATE TABLE IF NOT EXISTS pos_sales (
+    business_date TEXT NOT NULL, pos_item_id INTEGER NOT NULL REFERENCES pos_items(id),
+    qty REAL NOT NULL, gross REAL, batch_id INTEGER REFERENCES import_batches(id),
+    PRIMARY KEY (business_date, pos_item_id));
+"""
+
+
+def _migrate_to_7(c):
+    """Sales recorded on another POS (MICROS): its menu items, what each takes from tracked stock,
+    and the daily quantities from its sales report. Used to check the manager's records."""
+    for stmt in V7_TABLES.split(";"):
+        if stmt.strip():
+            c.execute(stmt)
+
+
+MIGRATIONS = {2: _migrate_to_2, 3: _migrate_to_3, 4: _migrate_to_4, 5: _migrate_to_5, 6: _migrate_to_6, 7: _migrate_to_7}
 
 
 def init_db():

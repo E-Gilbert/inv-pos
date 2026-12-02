@@ -17,6 +17,7 @@ import json
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.workbook.defined_name import DefinedName
 
 class ImportErrors(ValueError):
     """All row errors at once, so the user can fix the whole file in one go."""
@@ -26,7 +27,7 @@ class ImportErrors(ValueError):
 
 
 ING_HEADERS = ["name", "unit", "cost_per_unit", "par_level", "count_daily"]
-REC_HEADERS = ["menu_item", "category", "price", "ingredient", "qty_per_portion"]
+REC_HEADERS = ["menu_item_id", "menu_item", "variant", "category", "ingredient_id", "ingredient", "qty_per_portion", "unit", "recipe_notes"]
 UNIT_ALIASES = {
     "g": "g", "gram": "g", "grams": "g", "gm": "g", "gms": "g",
     "ml": "ml", "millilitre": "ml", "milliliter": "ml",
@@ -56,6 +57,152 @@ def _yes(v):
 
 
 def import_workbook(c, data: bytes):
+    """Import the generated recipe workbook without creating or renaming menu/inventory records.
+
+    Exported files match menu and inventory rows by their existing IDs.  Name matching is retained
+    only as a compatibility fallback for older workbooks.
+    """
+    wb = load_workbook(io.BytesIO(data), data_only=True)
+    sheets = {s.lower(): wb[s] for s in wb.sheetnames}
+    if "recipes" not in sheets:
+        raise ValueError("The workbook needs a 'Recipes' sheet. Download the template from INV-POS.")
+
+    ws = sheets["recipes"]
+    rows = _rows(ws)
+    if not rows:
+        raise ValueError("The Recipes sheet is empty.")
+
+    errors, changes = [], []
+    seen_items, seen_pairs = set(), set()
+    stats = {"ingredients": 0, "new_ingredients": 0, "updated": 0,
+             "menu_items": 0, "recipe_lines": 0, "unconfigured_menu_items": 0}
+
+    # Validate the complete proposed file before mutating recipes.
+    for n, r in rows:
+        item_id = r.get("menu_item_id")
+        item_name = str(r.get("menu_item") or "").strip()
+        mi = None
+        if item_id not in (None, ""):
+            try:
+                mi = c.execute("SELECT * FROM menu_items WHERE id = ?", (int(item_id),)).fetchone()
+            except (TypeError, ValueError):
+                mi = None
+            if not mi:
+                errors.append(f"Recipes row {n}: menu_item_id '{item_id}' is not on the current menu.")
+                continue
+        elif item_name:
+            mi = c.execute("SELECT * FROM menu_items WHERE name = ? COLLATE NOCASE", (item_name,)).fetchone()
+        if not mi:
+            errors.append(f"Recipes row {n}: unknown menu item id/name; no menu item was created.")
+            continue
+
+        if mi["id"] not in seen_items:
+            seen_items.add(mi["id"])
+            stats["menu_items"] += 1
+
+        ing_id = r.get("ingredient_id")
+        ing_name = str(r.get("ingredient") or "").strip()
+        ing = None
+        if ing_id not in (None, ""):
+            try:
+                ing = c.execute("SELECT * FROM ingredients WHERE id = ?", (int(ing_id),)).fetchone()
+            except (TypeError, ValueError):
+                ing = None
+            if not ing:
+                errors.append(f"Recipes row {n}: ingredient_id '{ing_id}' is not in current inventory.")
+                continue
+        elif ing_name:
+            ing = c.execute("SELECT * FROM ingredients WHERE name = ? COLLATE NOCASE", (ing_name,)).fetchone()
+        if not ing:
+            if any(r.get(key) not in (None, "") for key in ("ingredient", "ingredient_id", "qty_per_portion", "unit", "recipe_notes")):
+                errors.append(f"Recipes row {n}: unknown inventory ingredient id/name '{ing_name or ing_id}'; no inventory item was created.")
+            continue
+
+        pair = (mi["id"], ing["id"])
+        if pair in seen_pairs:
+            errors.append(f"Recipes row {n}: ingredient '{ing['name']}' is listed twice for '{mi['name']}'.")
+            continue
+        seen_pairs.add(pair)
+
+        unit_raw = str(r.get("unit") or "").strip().lower()
+        scale = 1
+        if not unit_raw:
+            errors.append(f"Recipes row {n}: choose a unit for '{ing['name']}'.")
+            continue
+        if unit_raw in SCALE_UNITS:
+            base_unit, scale = SCALE_UNITS[unit_raw]
+        else:
+            base_unit = UNIT_ALIASES.get(unit_raw)
+        if not base_unit:
+            errors.append(f"Recipes row {n}: unit '{unit_raw}' is invalid; use g, kg, ml, L or pcs.")
+            continue
+        if base_unit != ing["unit"]:
+            errors.append(f"Recipes row {n}: '{ing['name']}' is measured in {ing['unit']}, not {unit_raw}.")
+            continue
+
+        try:
+            qty = float(r.get("qty_per_portion")) * scale
+            if qty <= 0 or qty != qty:
+                raise ValueError
+        except (TypeError, ValueError):
+            errors.append(f"Recipes row {n}: qty_per_portion must be a number greater than 0.")
+            continue
+
+    if errors:
+        raise ImportErrors(errors)
+
+    # All mappings are valid: replace only recipes represented in the workbook.
+    for mi_id in seen_items:
+        old = {r["ingredient_id"]: r["qty"] for r in c.execute(
+            "SELECT ingredient_id, qty FROM recipe_lines WHERE menu_item_id = ?", (mi_id,))}
+        c.execute("DELETE FROM recipe_lines WHERE menu_item_id = ?", (mi_id,))
+        new = {}
+        for n, r in rows:
+            id_match = r.get("menu_item_id")
+            mi = None
+            if id_match not in (None, ""):
+                try:
+                    mi = c.execute("SELECT * FROM menu_items WHERE id = ?", (int(id_match),)).fetchone()
+                except (TypeError, ValueError):
+                    mi = None
+            if not mi:
+                name = str(r.get("menu_item") or "").strip()
+                mi = c.execute("SELECT * FROM menu_items WHERE name = ? COLLATE NOCASE", (name,)).fetchone() if name else None
+            if not mi or mi["id"] != mi_id:
+                continue
+
+            ing_id = r.get("ingredient_id")
+            ing_name = str(r.get("ingredient") or "").strip()
+            ing = None
+            if ing_id not in (None, ""):
+                try:
+                    ing = c.execute("SELECT * FROM ingredients WHERE id = ?", (int(ing_id),)).fetchone()
+                except (TypeError, ValueError):
+                    ing = None
+            if not ing and ing_name:
+                ing = c.execute("SELECT * FROM ingredients WHERE name = ? COLLATE NOCASE", (ing_name,)).fetchone()
+            if not ing:
+                continue
+
+            unit_raw = str(r.get("unit") or "").strip().lower()
+            scale = SCALE_UNITS[unit_raw][1] if unit_raw in SCALE_UNITS else 1
+            qty = float(r["qty_per_portion"]) * scale
+            note = str(r.get("recipe_notes") or "").strip() or None
+            c.execute("INSERT INTO recipe_lines(menu_item_id, ingredient_id, qty, note) VALUES (?, ?, ?, ?)",
+                      (mi_id, ing["id"], qty, note))
+            new[ing["id"]] = qty
+            stats["recipe_lines"] += 1
+        if old != new:
+            changes.append({"menu_item_id": mi_id, "field": "recipe", "old": old, "new": new})
+
+    stats["unconfigured_menu_items"] = c.execute(
+        "SELECT COUNT(*) FROM menu_items m WHERE m.active = 1 AND NOT EXISTS (SELECT 1 FROM recipe_lines rl WHERE rl.menu_item_id = m.id)"
+    ).fetchone()[0]
+    stats["changes"] = changes
+    return stats
+
+
+def import_workbook_legacy(c, data: bytes):
     wb = load_workbook(io.BytesIO(data), data_only=True)
     sheets = {s.lower(): wb[s] for s in wb.sheetnames}
     if "ingredients" not in sheets or "recipes" not in sheets:
@@ -201,6 +348,84 @@ def _style_header(ws, headers, widths):
 
 
 def export_workbook(c) -> bytes:
+    """Generate a menu-driven recipe template; it never recreates menu or inventory records."""
+    wb = Workbook()
+    wb.properties.title = "INV-POS Recipe Template"
+
+    inventory = wb.create_sheet("Inventory Reference")
+    inv_headers = ["inventory_id", "ingredient_name", "unit", "active"]
+    _style_header(inventory, inv_headers, [16, 32, 10, 10])
+    ings = c.execute("SELECT * FROM ingredients WHERE active = 1 ORDER BY name").fetchall()
+    for ing in ings:
+        inventory.append([ing["id"], ing["name"], ing["unit"], "yes"])
+
+    # Named range gives Excel a controlled ingredient dropdown instead of free-text names.
+    if ings:
+        wb.defined_names.add(DefinedName("InventoryItems",
+                                         attr_text=f"'Inventory Reference'!$B$2:$B${len(ings) + 1}"))
+
+    recipes = wb.active
+    recipes.title = "Recipes"
+    _style_header(recipes, REC_HEADERS, [14, 28, 16, 18, 14, 28, 18, 12, 40])
+
+    menu_rows = c.execute(
+        """SELECT m.id, m.name, m.variant, c.name AS category
+           FROM menu_items m LEFT JOIN categories c ON c.id = m.category_id
+           ORDER BY m.active DESC, c.sort, c.name, m.sort, m.name"""
+    ).fetchall()
+    for mi in menu_rows:
+        lines = c.execute(
+            """SELECT rl.qty, rl.note, i.id AS ingredient_id, i.name AS ingredient, i.unit
+               FROM recipe_lines rl JOIN ingredients i ON i.id = rl.ingredient_id
+               WHERE rl.menu_item_id = ? ORDER BY i.name""", (mi["id"],)).fetchall()
+        if lines:
+            for line in lines:
+                recipes.append([mi["id"], mi["name"], mi["variant"], mi["category"],
+                                line["ingredient_id"], line["ingredient"], line["qty"], line["unit"],
+                                line["note"]])
+        for _ in range(3):
+            recipes.append([mi["id"], mi["name"], mi["variant"], mi["category"],
+                            None, None, None, None, None])
+
+    if not menu_rows:
+        recipes.append([None, "", "", "", None, "", None, "", ""])
+
+    if ings:
+        ingredient_dv = DataValidation(type="list", formula1="=InventoryItems", allow_blank=True)
+        ingredient_dv.error = "Choose an inventory item from the dropdown."
+        ingredient_dv.errorTitle = "Invalid inventory item"
+        ingredient_dv.showErrorMessage = True
+        recipes.add_data_validation(ingredient_dv)
+        ingredient_dv.add("F2:F5000")
+    unit_dv = DataValidation(type="list", formula1='"g,kg,ml,L,pcs"', allow_blank=True)
+    unit_dv.error = "Choose g, kg, ml, L or pcs."
+    unit_dv.errorTitle = "Invalid unit"
+    unit_dv.showErrorMessage = True
+    recipes.add_data_validation(unit_dv)
+    unit_dv.add("H2:H5000")
+
+    notes = wb.create_sheet("Instructions")
+    for line in [
+        "This template is generated from the existing INV-POS menu and inventory lists.",
+        "Do not add menu items or inventory items: each recipe row must use an existing menu_item_id and ingredient_id.",
+        "One menu item may have multiple rows. Different variants (Small, Medium, Large) have separate menu_item_id values.",
+        "Ingredient name and quantity are required for configured recipe rows.",
+        "qty_per_portion is the amount for ONE serving. unit must match the inventory unit.",
+        "Use g or kg for gram-based stock, ml or L for liquid stock, and pcs for countable stock.",
+        "recipe_notes is optional (for example 'marinated first' or 'raw weight').",
+        "Each menu item has at least three blank rows for adding ingredients. If you need more, copy that item's ID, name, variant and category into another row.",
+        "For a prepared recipe, keep the ingredient, quantity and unit fields together on each row.",
+        "Blank ingredient fields clear that menu item’s recipe. Import first with preview, then approve by running Import.",
+    ]:
+        notes.append([line])
+    notes.column_dimensions["A"].width = 120
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _export_workbook_legacy(c) -> bytes:
     """Current data in template format. Empty database -> blank template with examples."""
     wb = Workbook()
     ws = wb.active
@@ -334,6 +559,20 @@ def resolve_units(c, parsed, mapping=None, auto=False):
                     unit, source = it["suggested_unit"], "suggested"
         out[it["key"]] = {"unit": unit, "source": source, "existing": ex}
     return out
+
+
+def skip_recorded(c, parsed):
+    """Drop sheets whose days are all already recorded, so the manager's month workbook can be
+    imported again each day and only its new sheets are added. Returns the last recorded date."""
+    last = c.execute("SELECT MAX(COALESCE(covers_to, business_date)) AS d FROM days").fetchone()["d"]
+    if last:
+        parsed["sheets"] = [s for s in parsed["sheets"] if not s["dates"] or s["dates"][0] > last]
+        keys = {row["key"] for s in parsed["sheets"] for row in s["rows"]}
+        parsed["items"] = [it for it in parsed["items"] if it["key"] in keys]
+        parsed["issues"] = [i for i in parsed["issues"]
+                            if not i.get("sheet") or any(s["name"] == i["sheet"] for s in parsed["sheets"])]
+        parsed["counts"] = {lvl: sum(1 for i in parsed["issues"] if i["level"] == lvl) for lvl in ("error", "warning", "info")}
+    return last
 
 
 def import_history(c, parsed, mapping, staff_id, filename=None, auto_units=False):

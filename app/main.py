@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import analytics, importer, licence, logic, reports, tabs, webauth, workbook
+from . import analytics, importer, licence, logic, reports, salescheck, tabs, webauth, workbook
 from .db import BASE_DIR, DATA_DIR, DEFAULT_SETTINGS, audit, get_setting, init_db, now, setting_float, tx
 from .logic import Conflict, RuleError
 from .security import (POS_PERMISSIONS, allowed, hash_pin, hash_token, new_token, permissions_for, pos_enabled,
@@ -1036,6 +1036,7 @@ def edit_ingredient(iid: int, body: Ingredient, staff=Depends(need("catalog.edit
 class RecipeLine(BaseModel):
     ingredient_id: int
     qty: float = Field(gt=0, le=1e7)
+    note: Optional[str] = Field(default=None, max_length=300)
 
 
 class MenuItem(BaseModel):
@@ -1065,7 +1066,7 @@ def menu_items(staff=Depends(need("catalog.edit"))):
                LEFT JOIN categories c ON c.id = m.category_id ORDER BY m.active DESC, c.name, m.name""")]
         for it in items:
             it["recipe"] = [dict(r) for r in c.execute(
-                """SELECT rl.ingredient_id, rl.qty, i.name, i.unit, i.cost_per_unit FROM recipe_lines rl
+                """SELECT rl.ingredient_id, rl.qty, rl.note, i.name, i.unit, i.cost_per_unit FROM recipe_lines rl
                    JOIN ingredients i ON i.id = rl.ingredient_id WHERE rl.menu_item_id = ? ORDER BY i.name""", (it["id"],))]
             it["food_cost"] = round(sum(r["qty"] * r["cost_per_unit"] for r in it["recipe"]), 2)
     return items
@@ -1105,7 +1106,8 @@ def _save_item(c, body: MenuItem, staff, iid=None):
     old_recipe = {r["ingredient_id"]: r["qty"] for r in c.execute("SELECT ingredient_id, qty FROM recipe_lines WHERE menu_item_id=?", (iid,))}
     c.execute("DELETE FROM recipe_lines WHERE menu_item_id = ?", (iid,))
     for rl in body.recipe:
-        c.execute("INSERT INTO recipe_lines(menu_item_id, ingredient_id, qty) VALUES (?,?,?)", (iid, rl.ingredient_id, rl.qty))
+        c.execute("INSERT INTO recipe_lines(menu_item_id, ingredient_id, qty, note) VALUES (?,?,?,?)",
+                  (iid, rl.ingredient_id, rl.qty, rl.note.strip() if rl.note else None))
     new_recipe = {rl.ingredient_id: rl.qty for rl in body.recipe}
     if old_recipe != new_recipe:
         audit(c, staff["id"], "menu.recipe_change", "menu_item", iid, {"old": old_recipe, "new": new_recipe})
@@ -1372,7 +1374,7 @@ def setup_status(staff=Depends(need("reports.view"))):
 @app.post("/api/import/stock-workbook")
 async def stock_workbook(file: UploadFile = File(...), mapping: str = Form(""), commit: bool = Query(False),
                          year: Optional[int] = Query(None, ge=2000, le=2100), month: Optional[int] = Query(None, ge=1, le=12),
-                         auto_units: bool = Query(False), open_day: bool = Query(False),
+                         auto_units: bool = Query(False), open_day: bool = Query(False), only_new: bool = Query(False),
                          staff=Depends(need("data.import"))):
     """Stock records for past days: CFC's workbook (one sheet per day) or a flat table (CSV, or one Excel
     sheet with a date column). Without commit: returns the analysis (items, units, discrepancies) and
@@ -1391,6 +1393,9 @@ async def stock_workbook(file: UploadFile = File(...), mapping: str = Form(""), 
         raise HTTPException(400, "Unit mapping is not valid.")
     with tx() as c:
         dup = c.execute("SELECT created_at FROM import_batches WHERE kind='stock_history' AND sha256=?", (parsed["sha256"],)).fetchone()
+        skipped_to = importer.skip_recorded(c, parsed) if only_new else None
+        if only_new and not any(s_["dates"] for s_ in parsed["sheets"]):
+            raise ValueError(f"Every day in this file is already recorded (up to {skipped_to}). Nothing to add.")
         plan = importer.resolve_units(c, parsed, m, auto_units)
         for it in parsed["items"]:
             p = plan[it["key"]]
@@ -1400,7 +1405,7 @@ async def stock_workbook(file: UploadFile = File(...), mapping: str = Form(""), 
             dates = [d for s_ in parsed["sheets"] for d in s_["dates"]]
             later = c.execute("SELECT business_date FROM days WHERE COALESCE(covers_to, business_date) >= ? ORDER BY business_date LIMIT 1",
                               (dates[0],)).fetchone() if dates else None
-            return {"commit": False, "already_imported": dup["created_at"] if dup else None,
+            return {"commit": False, "already_imported": dup["created_at"] if dup else None, "skipped_to": skipped_to,
                     "format": parsed.get("format"), "columns": parsed.get("columns", []),
                     "year": parsed["year"], "month": parsed["month"], "items": parsed["items"], "issues": parsed["issues"],
                     "counts": parsed["counts"], "first_date": dates[0] if dates else None, "last_date": dates[-1] if dates else None,
@@ -1415,6 +1420,137 @@ async def stock_workbook(file: UploadFile = File(...), mapping: str = Form(""), 
                 day_id = logic.open_day(c, staff["id"], today)
                 summary["opened_day"] = {"id": day_id, "business_date": today}
     return {"commit": True, **summary}
+
+
+# ---------------------------------------------------------------- sales check (MICROS)
+
+class PosRecipeLine(BaseModel):
+    ingredient_id: int
+    qty: float = Field(gt=0, le=1e7)
+
+
+class PosItemIn(BaseModel):
+    status: Literal["recipe", "none", "review"]
+    lines: list[PosRecipeLine] = Field(default_factory=list, max_length=40)
+    reason: str = Field(min_length=3, max_length=300)
+
+
+class MarkNewIn(BaseModel):
+    status: Literal["none", "review"]
+
+
+def _iso(d, field):
+    try:
+        return date.fromisoformat(d).isoformat()
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"{field} must look like 2026-11-30.") from None
+
+
+@app.post("/api/pos-sales/import")
+async def pos_sales_import(file: Optional[UploadFile] = File(None), text: str = Form(""), business_date: str = Form(""),
+                           commit: bool = Query(False), staff=Depends(need("data.import"))):
+    """One day's MICROS 'Subtotal By Family Group' report (Excel, CSV, PDF or text, or pasted text).
+    Without commit: shows what was read and saves nothing."""
+    if file is not None and file.filename:
+        data, name = await _read_upload(file), file.filename
+    elif text.strip():
+        data, name = text.encode("utf-8")[:MAX_UPLOAD], "pasted report.txt"
+    else:
+        raise HTTPException(400, "Choose the report file or paste the report text.")
+    try:
+        parsed = salescheck.parse_report(data, name)
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError("Couldn't read that report. Export it from MICROS as Excel or CSV and try again.") from e
+    day = _iso(business_date, "Business date") if business_date.strip() else None
+    with tx() as c:
+        return salescheck.import_sales(c, parsed, day, staff["id"], name, commit)
+
+
+@app.get("/api/pos-sales/days")
+def pos_sales_days(staff=Depends(need("stock.view"))):
+    with tx() as c:
+        return salescheck.sales_days(c)
+
+
+@app.get("/api/pos-sales/{business_date}")
+def pos_sales_day(business_date: str, staff=Depends(need("stock.view"))):
+    d = _iso(business_date, "Date")
+    with tx() as c:
+        return [dict(r) | {"display": salescheck.display_name(r["name"], r["level"])} for r in c.execute(
+            """SELECT p.id, p.name, p.level, p.family, p.status, s.qty, s.gross FROM pos_sales s
+               JOIN pos_items p ON p.id = s.pos_item_id WHERE s.business_date = ? ORDER BY p.family, p.name""", (d,))]
+
+
+@app.post("/api/pos-sales/{business_date}/delete")
+def pos_sales_delete(business_date: str, staff=Depends(need("data.import"))):
+    d = _iso(business_date, "Date")
+    with tx() as c:
+        return {"deleted": salescheck.delete_sales(c, d, staff["id"])}
+
+
+@app.get("/api/pos-items")
+def pos_items(staff=Depends(need("stock.view"))):
+    with tx() as c:
+        return {"items": salescheck.list_items(c),
+                "ingredients": [dict(r) for r in c.execute("SELECT id, name, unit FROM ingredients WHERE active = 1 ORDER BY name")]}
+
+
+@app.put("/api/pos-items/{item_id}")
+def pos_item_update(item_id: int, body: PosItemIn, staff=Depends(need("catalog.edit"))):
+    with tx() as c:
+        salescheck.update_item(c, item_id, body.status, [ln.model_dump() for ln in body.lines], body.reason.strip(), staff["id"])
+    return {"ok": True}
+
+
+@app.post("/api/pos-items/mark-new")
+def pos_items_mark_new(body: MarkNewIn, staff=Depends(need("catalog.edit"))):
+    with tx() as c:
+        return {"updated": salescheck.mark_new(c, body.status, staff["id"])}
+
+
+@app.post("/api/pos-items/import")
+async def pos_items_import(file: Optional[UploadFile] = File(None), standard: bool = Query(False), commit: bool = Query(False),
+                           staff=Depends(need("data.import"))):
+    """Recipe file for MICROS items (columns: number, level, name, family, status, stock_item, qty, unit, note).
+    standard=true uses the CFC component list shipped with INV-POS (menus/cfc_micros_recipes.csv)."""
+    if standard:
+        path = os.path.join(BASE_DIR, "menus", "cfc_micros_recipes.csv")
+        with open(path, "rb") as f:
+            data, name = f.read(), "cfc_micros_recipes.csv"
+    elif file is not None and file.filename:
+        data, name = await _read_upload(file), file.filename
+    else:
+        raise HTTPException(400, "Choose the recipe file.")
+    with tx() as c:
+        return salescheck.import_recipes(c, data, name, staff["id"], commit)
+
+
+@app.get("/api/pos-items/export.csv")
+def pos_items_export(staff=Depends(need("data.export"))):
+    with tx() as c:
+        body = salescheck.export_recipes(c)
+    return Response(body, media_type="text/csv",
+                    headers={"Content-Disposition": 'attachment; filename="micros_recipes.csv"'})
+
+
+@app.get("/api/pos-items/log")
+def pos_items_log(staff=Depends(need("reports.view"))):
+    with tx() as c:
+        return salescheck.recipe_log(c)
+
+
+@app.get("/api/sales-check")
+def sales_check(date_from: str = Query(..., alias="from"), date_to: str = Query(..., alias="to"),
+                staff=Depends(need("reports.view"))):
+    a, b = _iso(date_from, "From"), _iso(date_to, "To")
+    if b < a:
+        raise HTTPException(400, "'To' is before 'From'.")
+    if (date.fromisoformat(b) - date.fromisoformat(a)).days > 92:
+        raise HTTPException(400, "Choose up to three months at a time.")
+    with tx() as c:
+        return salescheck.sales_check(c, a, b)
 
 
 # ---------------------------------------------------------------- licence & devices

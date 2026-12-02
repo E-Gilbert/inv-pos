@@ -28,7 +28,7 @@ import psycopg
 from psycopg.types.numeric import FloatLoader
 from psycopg_pool import ConnectionPool
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 SCHEMA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema_pg.sql")
 WRITE_LOCK_KEY = 0x1A7_905  # arbitrary, constant: "INV-POS write lock"
 
@@ -36,7 +36,7 @@ WRITE_LOCK_KEY = 0x1A7_905  # arbitrary, constant: "INV-POS write lock"
 ID_TABLES = frozenset({
     "staff", "suppliers", "ingredients", "categories", "menu_items", "recipe_lines", "import_batches",
     "days", "shifts", "orders", "order_items", "purchase_orders", "po_lines", "refunds", "refund_lines",
-    "stock_movements", "audit_log", "licence", "tabs", "tab_lines",
+    "stock_movements", "audit_log", "licence", "tabs", "tab_lines", "pos_items",
 })
 
 
@@ -278,7 +278,20 @@ def connect(url):
     return Connection(pool(url))
 
 
-MIGRATIONS = {}  # {6: callable(conn)} — future Postgres migrations go here
+def _migrate_to_6(c):
+    c.execute("ALTER TABLE recipe_lines ADD COLUMN IF NOT EXISTS note TEXT")
+
+
+def _migrate_to_7(c):
+    with open(SCHEMA_FILE, encoding="utf-8") as f:
+        sql = f.read()
+    block = sql[sql.index("CREATE TABLE pos_items"):]
+    for stmt in block.split(";"):
+        if stmt.strip():
+            c._conn.execute(stmt.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
+
+
+MIGRATIONS = {6: _migrate_to_6, 7: _migrate_to_7}
 
 
 def init_db(url, default_settings):
@@ -316,7 +329,7 @@ def wipe(url):
         if sch == "public":
             tables = [r[0] for r in conn.execute(
                 "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")]
-            for t in ("schema_meta", *sorted(ID_TABLES), "settings", "sessions", "day_stock", "terminals",
+            for t in ("schema_meta", *sorted(ID_TABLES), "pos_recipe_lines", "pos_sales", "settings", "sessions", "day_stock", "terminals",
                       "licence_revocations"):
                 if t in tables:
                     conn._conn.execute(f"DROP TABLE IF EXISTS public.{t} CASCADE")  # nosec B608
