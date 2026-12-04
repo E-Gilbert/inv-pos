@@ -9,7 +9,8 @@ Website: **Admin → Inventory → Sales check**. Engine endpoints are listed in
    (`30th`, `1st`, `2nd-3rd`); a sheet called `Sheet1` is skipped.
 2. **MICROS report.** Print *Subtotal By Family Group* with Period From and To both set to the business day, export
    it (Excel or CSV preferred, PDF works), and import it under *Sales check → MICROS reports*. Check that every line
-   shows a tick (quantity × price matches gross sales) before saving.
+   shows a tick (quantity × price matches gross sales) before saving. When the manager's sheet covers several days
+   ("1st-2nd"), a MICROS report for exactly those days is accepted; single-day reprints for those days replace it.
 3. **Check.** *Sales check → Check* shows each tracked item for the day and for the period.
 
 ## Reading the check

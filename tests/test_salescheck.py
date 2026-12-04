@@ -135,7 +135,7 @@ def test_same_day_replaces_range_rejected_new_items_flagged(cl):
 
     week = REPORT.replace("Period From : 11/30/2026 To : 11/30/2026", "Period From : 11/16/2026 To : 11/29/2026")
     r = cl.post("/api/pos-sales/import?commit=true", headers=M, data={"text": week})
-    assert r.status_code == 400 and "single business day" in r.text
+    assert r.status_code == 400 and "print the report for each day" in r.text
 
 
 def test_recipe_change_needs_reason_and_is_logged(cl):
@@ -162,3 +162,50 @@ def test_standard_cfc_recipe_file_is_valid():
     rows = list(csv.DictReader(open("menus/cfc_micros_recipes.csv", encoding="utf-8")))
     assert rows and all(r["status"] in ("recipe", "none", "review") for r in rows)
     assert all(r["stock_item"] and float(r["qty"]) > 0 for r in rows if r["status"] == "recipe")
+
+
+def test_combined_report_for_combined_sheet_then_daily_reprints_replace_it(cl):
+    M = login(cl, "2222")
+    wb = Workbook()
+    wb.remove(wb.active)
+    for name, rows in {"28th": [("goat", 5, 0, 4.4, 0.6), ("chapati", 10, 30, 12, 26), ("milk", 3, 0, 2, 1)],
+                       "29th-30th": [("goat", 4.4, 2, 5.5, 0.6), ("chapati", 12, 30, 20, 22), ("milk", 2, 2, 0.8, 3)]}.items():
+        ws = wb.create_sheet(name)
+        ws.append([None, None, "opening", "additions", "closing", "actual sales", "system sales", "variance", None])
+        for i, (item, o, a, c_, s_) in enumerate(rows, start=2):
+            ws.append([None, item, o, a or None, c_, f"=C{i}+D{i}-E{i}", s_, f"=G{i}-F{i}", None])
+    buf = io.BytesIO()
+    wb.save(buf)
+    r = cl.post("/api/import/stock-workbook?commit=true&year=2026&month=11", headers=M,
+                files={"file": ("nov.xlsx", buf.getvalue())},
+                data={"mapping": json.dumps({"goat": {"unit": "kg"}, "chapati": {"unit": "pcs"}, "milk": {"unit": "L"}})})
+    assert r.status_code == 200, r.text
+    assert cl.post("/api/pos-items/import?commit=true", headers=M, files={"file": ("r.csv", RECIPES.encode())}).status_code == 200
+
+    combined = REPORT.replace("Period From : 11/30/2026", "Period From : 11/29/2026")
+    p = cl.post("/api/pos-sales/import", headers=M, data={"text": combined})
+    assert p.status_code == 200, p.text
+    assert p.json()["covers_to"] == "2026-11-30"
+    assert cl.post("/api/pos-sales/import?commit=true", headers=M, data={"text": combined}).status_code == 200
+    chk = cl.get("/api/sales-check?from=2026-11-29&to=2026-11-30", headers=M).json()
+    block = next(d for d in chk["days"] if d["date"] == "2026-11-29")
+    assert block["covers_to"] == "2026-11-30" and block["complete"] is True
+    chap = next(x for x in block["items"] if x["name"] == "chapati")
+    assert chap["calculated"] == 26          # 4 combos + 20 chapati + 2 white chapati, both days together
+    days = cl.get("/api/pos-sales/days", headers=M).json()
+    assert days[0]["business_date"] == "2026-11-29" and days[0]["covers_to"] == "2026-11-30"
+
+    # a combined report needs a combined sheet for exactly the same days
+    wrong = REPORT.replace("Period From : 11/30/2026 To : 11/30/2026", "Period From : 11/28/2026 To : 11/30/2026")
+    assert cl.post("/api/pos-sales/import", headers=M, data={"text": wrong}).status_code == 400
+
+    # the daily reprint for the first day replaces the combined report, not adds to it
+    day1 = REPORT.replace("To : 11/30/2026", "To : 11/29/2026").replace("From : 11/30/2026", "From : 11/29/2026").replace("Chapati Regular 60.00 20", "Chapati Regular 60.00 12").replace("1,016.95", "610.17")
+    p = cl.post("/api/pos-sales/import", headers=M, data={"text": day1}).json()
+    assert p["replaces_ranges"] == [{"from": "2026-11-29", "to": "2026-11-30"}]
+    cl.post("/api/pos-sales/import?commit=true", headers=M, data={"text": day1})
+    sold = {x["display"]: x["qty"] for x in cl.get("/api/pos-sales/2026-11-29", headers=M).json()}
+    assert sold["Chapati"] == 12
+    block = next(d for d in cl.get("/api/sales-check?from=2026-11-29&to=2026-11-30", headers=M).json()["days"]
+                 if d["date"] == "2026-11-29")
+    assert block["has_pos"] is False        # the 30th still needs its own report

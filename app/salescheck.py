@@ -477,13 +477,38 @@ def recipe_log(c, limit=200):
 
 # ---------------------------------------------------------------- daily sales import
 
+def _report_ranges(c):
+    """Saved MICROS reports as (batch_id, first_date, last_date). A report for several days is stored
+    under its first date; its last date is kept in the import batch summary."""
+    out = {}
+    for r in c.execute("""SELECT s.batch_id, MIN(s.business_date) AS d, MAX(b.summary) AS summary
+                          FROM pos_sales s LEFT JOIN import_batches b ON b.id = s.batch_id
+                          GROUP BY s.batch_id, s.business_date"""):
+        try:
+            to = json.loads(r["summary"] or "{}").get("covers_to")
+        except ValueError:
+            to = None
+        key = (r["batch_id"], r["d"])
+        out[key] = (r["batch_id"], r["d"], to or r["d"])
+    return list(out.values())
+
+
 def import_sales(c, parsed, business_date, staff_id, filename=None, commit=False):
-    """Save one day's MICROS quantities. A second report for the same day replaces the first."""
+    """Save a MICROS report. Normally one business day; a report for several days is accepted only
+    when the stock records hold one sheet for exactly those days (e.g. '1st-2nd'). Any saved report
+    that overlaps the new one's days is replaced, so daily reprints can replace a combined report."""
     from .db import audit, now
     errors = [i["message"] for i in parsed["issues"] if i["level"] == "error"]
     pf, pt = parsed["period_from"], parsed["period_to"]
+    covers_to = None
     if pf and pt and pf != pt:
-        errors.append(f"This report covers {pf} to {pt}. Print the report for a single business day.")
+        block = c.execute("SELECT 1 FROM days WHERE business_date = ? AND covers_to = ?", (pf, pt)).fetchone()
+        if block:
+            covers_to = pt
+        else:
+            errors.append(f"This report covers {pf} to {pt}. A report for more than one day is accepted only when the "
+                          f"stock records have one sheet for exactly those days (import the records first). "
+                          f"Otherwise print the report for each day.")
     day = business_date or pf
     if not day:
         errors.append("Choose the business date of this report.")
@@ -495,6 +520,7 @@ def import_sales(c, parsed, business_date, staff_id, filename=None, commit=False
         datetime.strptime(day, "%Y-%m-%d")
     except ValueError as e:
         raise ValueError("Business date must look like 2026-11-30.") from e
+    last = covers_to or day
 
     known = {}
     for it in parsed["items"]:
@@ -502,9 +528,9 @@ def import_sales(c, parsed, business_date, staff_id, filename=None, commit=False
         if not row and it.get("number"):
             row = c.execute("SELECT id, status FROM pos_items WHERE code = ?", (item_code(None, it["name"], it["level"]),)).fetchone()
         known[it["code"]] = row
-    existing = c.execute("SELECT COUNT(*) AS n, SUM(qty) AS q FROM pos_sales WHERE business_date = ?", (day,)).fetchone()
+    overlap = [r for r in _report_ranges(c) if r[1] <= last and r[2] >= day]
     dup = c.execute("SELECT created_at FROM import_batches WHERE kind = 'pos_sales' AND sha256 = ?", (parsed["sha256"],)).fetchone()
-    preview = {"business_date": day, "period_from": pf, "period_to": pt, "items": len(parsed["items"]),
+    preview = {"business_date": day, "covers_to": covers_to, "period_from": pf, "period_to": pt, "items": len(parsed["items"]),
                "total_qty": parsed["total_qty"], "tax_ratio": parsed["tax_ratio"],
                "checked": sum(1 for it in parsed["items"] if it.get("checked")),
                "unchecked": sum(1 for it in parsed["items"] if it.get("checked") is None),
@@ -512,7 +538,9 @@ def import_sales(c, parsed, business_date, staff_id, filename=None, commit=False
                "new_items": [it["display"] for it in parsed["items"] if not known[it["code"]]],
                "review_items": [it["display"] for it in parsed["items"]
                                 if known[it["code"]] and known[it["code"]]["status"] in ("new", "review")],
-               "replaces": bool(existing and existing["n"]), "already_imported": dup["created_at"] if dup else None,
+               "replaces": bool(overlap),
+               "replaces_ranges": [{"from": r[1], "to": r[2]} for r in overlap],
+               "already_imported": dup["created_at"] if dup else None,
                "issues": parsed["issues"],
                "lines": [{"display": it["display"], "family": it["family"], "price": it["price"], "qty": it["qty"],
                           "gross": it["gross"], "checked": it.get("checked")} for it in parsed["items"]]}
@@ -520,28 +548,39 @@ def import_sales(c, parsed, business_date, staff_id, filename=None, commit=False
         return {"commit": False, **preview}
     if dup:
         raise ValueError(f"This exact report was already imported ({dup['created_at']}). Nothing was changed.")
-    batch = c.execute("INSERT INTO import_batches(kind, filename, sha256, staff_id, created_at) VALUES ('pos_sales', ?, ?, ?, ?)",
-                      (filename, parsed["sha256"], staff_id, now())).lastrowid
-    c.execute("DELETE FROM pos_sales WHERE business_date = ?", (day,))
+    summary = {"business_date": day, "covers_to": covers_to, "items": len(parsed["items"]), "total_qty": parsed["total_qty"],
+               "new_items": 0, "replaced": bool(overlap)}
+    batch = c.execute("INSERT INTO import_batches(kind, filename, sha256, staff_id, created_at, summary) VALUES ('pos_sales', ?, ?, ?, ?, ?)",
+                      (filename, parsed["sha256"], staff_id, now(), json.dumps(summary))).lastrowid
+    for bid, d0, _ in overlap:
+        if bid is None:
+            c.execute("DELETE FROM pos_sales WHERE batch_id IS NULL AND business_date = ?", (d0,))
+        else:
+            c.execute("DELETE FROM pos_sales WHERE batch_id = ?", (bid,))
+    c.execute("DELETE FROM pos_sales WHERE business_date BETWEEN ? AND ?", (day, last))
     created = 0
     for it in parsed["items"]:
-        iid, new = _ensure_item(c, it, day)
+        iid, new = _ensure_item(c, it, last)
         created += new
         c.execute("""INSERT INTO pos_sales(business_date, pos_item_id, qty, gross, batch_id) VALUES (?, ?, ?, ?, ?)
                      ON CONFLICT(business_date, pos_item_id) DO UPDATE SET qty = pos_sales.qty + excluded.qty""",
                   (day, iid, it["qty"], it["gross"], batch))
-    summary = {"business_date": day, "items": len(parsed["items"]), "total_qty": parsed["total_qty"],
-               "new_items": created, "replaced": preview["replaces"]}
+    summary["new_items"] = created
     c.execute("UPDATE import_batches SET summary = ? WHERE id = ?", (json.dumps(summary), batch))
     audit(c, staff_id, "pos.sales_import", "import_batch", batch, summary | {"filename": filename})
     return {"commit": True, **summary}
 
 
 def sales_days(c, limit=60):
-    return [dict(r) for r in c.execute(
+    ranges = {(r[1]): r[2] for r in _report_ranges(c)}
+    rows = [dict(r) for r in c.execute(
         """SELECT s.business_date, COUNT(*) AS items, SUM(s.qty) AS qty, MAX(b.created_at) AS imported_at
            FROM pos_sales s LEFT JOIN import_batches b ON b.id = s.batch_id
            GROUP BY s.business_date ORDER BY s.business_date DESC LIMIT ?""", (limit,))]
+    for r in rows:
+        to = ranges.get(r["business_date"])
+        r["covers_to"] = to if to and to != r["business_date"] else None
+    return rows
 
 
 def delete_sales(c, business_date, staff_id):
@@ -604,8 +643,10 @@ def sales_check(c, date_from, date_to):
     days = c.execute("""SELECT id, business_date, covers_to, status, source FROM days
                         WHERE COALESCE(covers_to, business_date) >= ? AND business_date <= ?
                         ORDER BY business_date""", (date_from, date_to)).fetchall()
-    sale_dates = {r["business_date"] for r in c.execute(
-        "SELECT DISTINCT business_date FROM pos_sales WHERE business_date BETWEEN ? AND ?", (date_from, date_to))}
+    sale_dates = set()
+    for _, d0, d1 in _report_ranges(c):
+        if d1 >= date_from and d0 <= date_to:
+            sale_dates.update(x for x in _dates(d0, d1) if date_from <= x <= date_to)
 
     # Previous counted closing per item, for stock missing overnight.
     prev_close = {}
